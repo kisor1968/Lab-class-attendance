@@ -14,6 +14,7 @@ import time
 import zipfile
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
+from datetime import time as dtime
 
 import bcrypt
 import pandas as pd
@@ -25,6 +26,7 @@ from psycopg2.pool import ThreadedConnectionPool
 
 ROT_STEP, ROT_GRACE = 30, 2   # QR code changes every 30 s; accepted for about 60-90 s
 MAX_FAILS, LOCK_MIN, PIN_LEN = 5, 10, 4
+TIME_SLOTS = ["09:00 - 11:00", "11:00 - 13:00", "14:00 - 16:00", "16:00 - 18:00"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -71,6 +73,23 @@ CREATE TABLE IF NOT EXISTS teacher_batches(
 CREATE TABLE IF NOT EXISTS attempts(id SERIAL PRIMARY KEY, kind TEXT, ref INTEGER, ts TEXT);
 CREATE TABLE IF NOT EXISTS audit_log(
   id SERIAL PRIMARY KEY, ts TEXT, user_id INTEGER, action TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS programmes(
+  id SERIAL PRIMARY KEY, dept_id INTEGER NOT NULL REFERENCES departments(id),
+  name TEXT NOT NULL, UNIQUE(dept_id, name));
+CREATE TABLE IF NOT EXISTS semesters(
+  id SERIAL PRIMARY KEY, dept_id INTEGER NOT NULL REFERENCES departments(id),
+  name TEXT NOT NULL, UNIQUE(dept_id, name));
+CREATE TABLE IF NOT EXISTS batches(
+  id SERIAL PRIMARY KEY, dept_id INTEGER NOT NULL REFERENCES departments(id),
+  name TEXT NOT NULL, programme TEXT DEFAULT '', semester TEXT DEFAULT '',
+  UNIQUE(dept_id, name));
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS programme TEXT DEFAULT '';
+ALTER TABLE courses ADD COLUMN IF NOT EXISTS semester TEXT DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS slot_date TEXT DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS slot TEXT DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS late_after_min INTEGER DEFAULT 0;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_closed INTEGER DEFAULT 0;
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS late INTEGER DEFAULT 0;
 """
 
 
@@ -233,7 +252,7 @@ def init_db():
 
 
 # ------------------------------------------------- Backblaze B2 (records)
-TABLES = ["departments", "users", "students", "courses", "experiments", "sessions",
+TABLES = ["departments", "programmes", "semesters", "batches", "users", "students", "courses", "experiments", "sessions",
           "attendance", "experiment_completion", "teacher_batches", "audit_log", "settings"]
 NULL_COLS = {"dept_id", "experiment_id", "closed_ts", "archived_ts", "number", "user_id"}
 
@@ -258,11 +277,12 @@ def _slug(t):
 
 
 def session_record(sid):
-    s = q("SELECT s.id, s.start_ts, s.closed_ts, s.topic, s.batch, s.window_min, "
+    s = q("SELECT s.id, s.start_ts, s.closed_ts, s.topic, s.batch, s.window_min, s.slot_date, s.slot, "
+          "s.late_after_min, s.auto_closed, "
           "d.name AS department, c.code AS course_code, c.title AS course_title, u.name AS teacher "
           "FROM sessions s JOIN departments d ON d.id=s.dept_id JOIN courses c ON c.id=s.course_id "
           "JOIN users u ON u.id=s.teacher_id WHERE s.id=?", (sid,))[0]
-    s["present"] = q("SELECT st.roll, st.name, st.batch, a.ts, a.method FROM attendance a "
+    s["present"] = q("SELECT st.roll, st.name, st.batch, a.ts, a.method, a.late FROM attendance a "
                      "JOIN students st ON st.id=a.student_id WHERE a.session_id=? ORDER BY st.roll", (sid,))
     s["experiment_completed"] = q(
         "SELECT st.roll, st.name, ec.completed_ts, ec.remarks FROM experiment_completion ec "
@@ -381,6 +401,14 @@ def teacher_batches(user_id):
                                   (user_id,))]
 
 
+def dept_batches(dept_id):
+    """All batch names of a department: created in Setup or found in the student list."""
+    names = {r["name"] for r in q("SELECT name FROM batches WHERE dept_id=?", (dept_id,))}
+    names |= {r["batch"] for r in q("SELECT DISTINCT batch FROM students WHERE dept_id=? AND batch<>''",
+                                    (dept_id,))}
+    return sorted(names, key=str.lower)
+
+
 # ------------------------------------------------------- student logic
 ALIASES = {
     "roll": {"roll", "rollno", "rollnumber", "rollnum"},
@@ -409,6 +437,19 @@ def read_table(file):
     return normalize(df)
 
 
+def register_groups(c, dept_id, programme, semester, batch):
+    """Programmes, semesters and batches found in student data join the Setup lists."""
+    if programme:
+        c.execute("INSERT INTO programmes(dept_id,name) VALUES(?,?) ON CONFLICT DO NOTHING",
+                  (dept_id, programme))
+    if semester:
+        c.execute("INSERT INTO semesters(dept_id,name) VALUES(?,?) ON CONFLICT DO NOTHING",
+                  (dept_id, semester))
+    if batch:
+        c.execute("INSERT INTO batches(dept_id,name,programme,semester) VALUES(?,?,?,?) "
+                  "ON CONFLICT DO NOTHING", (dept_id, batch, programme, semester))
+
+
 def import_students(dept_id, df):
     df = normalize(df)
     if not {"roll", "name"} <= set(df.columns):
@@ -420,6 +461,7 @@ def import_students(dept_id, df):
             if not roll or not nm:
                 continue
             vals = tuple(str(r.get(k, "")).strip() for k in ("programme", "semester", "batch"))
+            register_groups(c, dept_id, *vals)
             ex = c.execute("SELECT id FROM students WHERE dept_id=? AND roll=?",
                            (dept_id, roll)).fetchone()
             if ex:
@@ -438,6 +480,23 @@ def scan_window_open(s):
     return s["status"] == "open" and now() <= parse(s["start_ts"]) + timedelta(minutes=s["window_min"])
 
 
+def auto_close_session(sid, end_dt):
+    """Close a session whose scan window has ended and save its record. Safe to call twice."""
+    with db() as c:
+        changed = c.execute("UPDATE sessions SET status='closed', closed_ts=?, auto_closed=1 "
+                            "WHERE id=? AND status='open'", (iso(end_dt), sid)).rowcount
+    if changed:
+        audit(None, "session_auto_close", f"session {sid}")
+        archive_session(sid)
+
+
+def auto_close_expired():
+    for r in q("SELECT id, start_ts, window_min FROM sessions WHERE status='open'"):
+        end = parse(r["start_ts"]) + timedelta(minutes=r["window_min"])
+        if now() > end:
+            auto_close_session(r["id"], end)
+
+
 def student_mark(sess, roll, pin):
     bad = "Roll number or PIN is incorrect."
     rows = q("SELECT * FROM students WHERE dept_id=? AND UPPER(roll)=UPPER(?)",
@@ -453,11 +512,18 @@ def student_mark(sess, roll, pin):
     clear_fails("student", s["id"])
     if sess["batch"] != "All" and s["batch"].lower() != sess["batch"].lower():
         return False, "This session is not for your batch."
+    late_after = int(sess.get("late_after_min") or 0)
+    mins_in = (now() - parse(sess["start_ts"])).total_seconds() / 60
+    late = 1 if late_after and mins_in > late_after else 0
     with db() as c:
-        cur = c.execute("INSERT INTO attendance(session_id,student_id,ts,method) "
-                        "VALUES(?,?,?,'QR') ON CONFLICT DO NOTHING", (sess["id"], s["id"], iso(now())))
+        cur = c.execute("INSERT INTO attendance(session_id,student_id,ts,method,late) "
+                        "VALUES(?,?,?,'QR',?) ON CONFLICT DO NOTHING",
+                        (sess["id"], s["id"], iso(now()), late))
         if cur.rowcount == 0:
             return True, f"You are already marked present, {s['name']}."
+    if late:
+        return True, (f"Attendance marked for {s['name']}, but flagged as LATE "
+                      f"({int(mins_in)} min after the session started). You may close this page.")
     return True, f"Attendance marked for {s['name']}. You may close this page."
 
 
@@ -483,6 +549,9 @@ def student_page(sid, token):
     if not scan_window_open(s):
         st.warning("Attendance for this session is closed. Please contact your teacher.")
         return
+    late_after = int(s.get("late_after_min") or 0)
+    if late_after:
+        st.caption(f"Entries made more than {late_after} minutes after the session started are flagged as late.")
     with st.form("mark"):
         roll = st.text_input("Roll number")
         pin = st.text_input("Your PIN", type="password")
@@ -581,25 +650,47 @@ def page_new_session():
     exp_id = st.selectbox("Experiment", [None] + list(emap),
                           format_func=lambda i: "Other (type below)" if i is None else emap[i])
     topic = emap[exp_id] if exp_id else st.text_input("Experiment / topic title")
-    batches = [r["batch"] for r in q("SELECT DISTINCT batch FROM students WHERE dept_id=? "
-                                     "AND batch<>'' ORDER BY batch", (dept,))]
+    batches = dept_batches(dept)
     mine = teacher_batches(u["id"]) if u["role"] == "teacher" else []
     if mine:
         st.caption("You can run sessions for the batches assigned to you.")
     batch = st.selectbox("Batch", mine if mine else ["All"] + batches)
-    window = st.slider("Students can scan for (minutes)", 5, 60, 10)
+
+    d1, d2 = st.columns(2)
+    sdate = d1.date_input("Session date", date.today(),
+                          min_value=date.today() - timedelta(days=7), max_value=date.today())
+    pick = d2.selectbox("Time slot", TIME_SLOTS + ["Custom"])
+    slot = pick
+    slot_ok = True
+    if pick == "Custom":
+        t1, t2 = st.columns(2)
+        t_from = t1.time_input("Slot starts", dtime(9, 0))
+        t_to = t2.time_input("Slot ends", dtime(11, 0))
+        slot = f"{t_from:%H:%M} - {t_to:%H:%M}"
+        slot_ok = t_to > t_from
+    if sdate != date.today():
+        st.caption("The QR code goes live as soon as you press the button; the chosen date and "
+                   "slot are recorded on the session and in reports.")
+    window = st.slider("Students can scan for (minutes)", 5, 60, 15)
+    late_after = st.number_input("Flag entries as late after (minutes from start)", 1, window,
+                                 min(5, window))
+    st.caption("The session closes automatically when the scan window ends. You can also close it earlier.")
     if st.button("Start session & show QR", type="primary"):
         if not topic.strip():
             st.error("Please enter the experiment or topic title.")
+            return
+        if not slot_ok:
+            st.error("The custom time slot must end after it starts.")
             return
         if mine and batch not in mine:
             st.error("This batch is not assigned to you.")
             return
         sid = x("INSERT INTO sessions(dept_id,course_id,experiment_id,topic,batch,teacher_id,"
-                "start_ts,window_min,token) VALUES(?,?,?,?,?,?,?,?,?)",
+                "start_ts,window_min,token,slot_date,slot,late_after_min) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (dept, course_id, exp_id, topic.strip(), batch, u["id"], iso(now()), window,
-                 secrets.token_urlsafe(8)))
-        audit(u["id"], "session_start", f"session {sid}")
+                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after)))
+        audit(u["id"], "session_start", f"session {sid}; {sdate} {slot}")
         st.session_state.open_session = sid
         st.session_state.goto = "Session"
         st.rerun()
@@ -607,7 +698,12 @@ def page_new_session():
 
 @st.fragment(run_every=10)
 def qr_panel(sid, base):
-    s = q("SELECT token, status FROM sessions WHERE id=?", (sid,))[0]
+    s = q("SELECT token, status, start_ts, window_min FROM sessions WHERE id=?", (sid,))[0]
+    if s["status"] == "open":
+        end = parse(s["start_ts"]) + timedelta(minutes=s["window_min"])
+        if now() > end:   # time window over: close automatically and refresh the page
+            auto_close_session(sid, end)
+            st.rerun()
     if s["status"] != "open":
         st.caption("Session closed.")
         return
@@ -617,10 +713,13 @@ def qr_panel(sid, base):
 
 @st.fragment(run_every=5)
 def live_list(sid):
-    rows = q('SELECT st.roll AS "Roll", st.name AS "Name", a.ts AS "Time", a.method AS "Method" '
+    rows = q('SELECT st.roll AS "Roll", st.name AS "Name", a.ts AS "Time", a.method AS "Method", '
+             "CASE WHEN a.late=1 THEN 'Late' ELSE '' END AS \"Flag\" "
              "FROM attendance a JOIN students st ON st.id=a.student_id "
              "WHERE a.session_id=? ORDER BY a.ts", (sid,))
-    st.metric("Present", len(rows))
+    m1, m2 = st.columns(2)
+    m1.metric("Present", len(rows))
+    m2.metric("Late", sum(r["Flag"] == "Late" for r in rows))
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True)
     else:
@@ -687,7 +786,8 @@ def page_session():
     default = st.session_state.get("open_session")
     sid = st.selectbox("Session", ids, index=ids.index(default) if default in ids else 0,
                        format_func=lambda i: next(
-                           f"#{r['id']} · {r['start_ts'][:16]} · {r['code']} · {r['topic']} · "
+                           f"#{r['id']} · {r.get('slot_date') or r['start_ts'][:10]} "
+                           f"{r.get('slot') or r['start_ts'][11:16]} · {r['code']} · {r['topic']} · "
                            f"{r['batch']} · {r['status']}" for r in rows if r["id"] == i))
     s = next(r for r in rows if r["id"] == sid)
 
@@ -719,7 +819,17 @@ def page_session():
                                 "An admin can retry from Administration."))
                 st.rerun()
     else:
-        st.info(f"Closed at {s['closed_ts']}. Changes now need a reason and are logged.")
+        if s.get("auto_closed"):
+            st.info(f"Closed automatically at {s['closed_ts']} when the scan window ended. "
+                    "Changes now need a reason and are logged.")
+            if st.button("Reopen for 10 more minutes"):
+                used = int((now() - parse(s["start_ts"])).total_seconds() // 60) + 1
+                x("UPDATE sessions SET status='open', closed_ts=NULL, archived_ts=NULL, auto_closed=0, "
+                  "window_min=? WHERE id=?", (used + 10, sid))
+                audit(u["id"], "session_reopen", f"session {sid}")
+                st.rerun()
+        else:
+            st.info(f"Closed at {s['closed_ts']}. Changes now need a reason and are logged.")
 
     live_list(sid)
     experiment_panel(s, u)
@@ -834,8 +944,7 @@ def attendance_report(dept):
         st.info("No courses yet.")
         return
     cmap = {c["id"]: f"{c['code']} · {c['title']}" for c in courses}
-    batches = [r["batch"] for r in q("SELECT DISTINCT batch FROM students WHERE dept_id=? "
-                                     "AND batch<>'' ORDER BY batch", (dept,))]
+    batches = dept_batches(dept)
     c1, c2, c3, c4 = st.columns(4)
     course_id = c1.selectbox("Course", list(cmap), format_func=cmap.get)
     batch = c2.selectbox("Batch", ["All"] + batches)
@@ -845,7 +954,7 @@ def attendance_report(dept):
     st.caption("Only closed (submitted) sessions are counted.")
 
     sess = q("SELECT * FROM sessions WHERE dept_id=? AND course_id=? AND status='closed' "
-             "AND LEFT(start_ts,10) BETWEEN ? AND ? ORDER BY start_ts",
+             "AND COALESCE(NULLIF(slot_date,''), LEFT(start_ts,10)) BETWEEN ? AND ? ORDER BY start_ts",
              (dept, course_id, str(d_from), str(d_to)))
     if batch != "All":
         sess = [s for s in sess if s["batch"] in ("All", batch)]
@@ -854,23 +963,28 @@ def attendance_report(dept):
     if not sess or not stu:
         st.info("No closed sessions or students match these filters.")
         return
-    marks = {(a["session_id"], a["student_id"]) for a in q(
-        "SELECT session_id, student_id FROM attendance WHERE session_id IN (%s)"
-        % ",".join("?" * len(sess)), [s["id"] for s in sess])}
+    arows = q("SELECT session_id, student_id, late FROM attendance WHERE session_id IN (%s)"
+              % ",".join("?" * len(sess)), [s["id"] for s in sess])
+    marks = {(a["session_id"], a["student_id"]) for a in arows}
+    late_marks = {(a["session_id"], a["student_id"]) for a in arows if a["late"]}
     summary = []
     for r in stu:
         mine = [s for s in sess if s["batch"] == "All" or s["batch"].lower() == r["batch"].lower()]
         pres = sum((s["id"], r["id"]) in marks for s in mine)
         pct = round(100 * pres / len(mine), 1) if mine else 0.0
         summary.append({"Roll": r["roll"], "Name": r["name"], "Batch": r["batch"],
-                        "Sessions held": len(mine), "Present": pres, "Attendance %": pct,
+                        "Sessions held": len(mine), "Present": pres,
+                        "Late arrivals": sum((s["id"], r["id"]) in late_marks for s in mine),
+                        "Attendance %": pct,
                         "Status": "Below threshold" if mine and pct < thr else "OK"})
     sdf = pd.DataFrame(summary)
     st.metric("Students below threshold", int((sdf["Status"] == "Below threshold").sum()))
     st.dataframe(sdf, hide_index=True)
     detail = pd.DataFrame(q(
-        'SELECT s.id AS "Session", LEFT(s.start_ts,10) AS "Date", s.topic AS "Experiment", s.batch AS "Batch", '
-        'st.roll AS "Roll", st.name AS "Name", a.method AS "Method", a.ts AS "Time" FROM attendance a '
+        'SELECT s.id AS "Session", COALESCE(NULLIF(s.slot_date,\'\'), LEFT(s.start_ts,10)) AS "Date", '
+        's.slot AS "Slot", s.topic AS "Experiment", s.batch AS "Batch", '
+        'st.roll AS "Roll", st.name AS "Name", a.method AS "Method", a.ts AS "Time", '
+        "CASE WHEN a.late=1 THEN 'Yes' ELSE '' END AS \"Late\" FROM attendance a "
         "JOIN sessions s ON s.id=a.session_id JOIN students st ON st.id=a.student_id "
         "WHERE s.id IN (%s) ORDER BY s.start_ts, st.roll" % ",".join("?" * len(sess)),
         [s["id"] for s in sess]))
@@ -895,8 +1009,7 @@ def experiment_report(dept):
         st.info("No courses yet.")
         return
     cmap = {c["id"]: f"{c['code']} · {c['title']}" for c in courses}
-    batches = [r["batch"] for r in q("SELECT DISTINCT batch FROM students WHERE dept_id=? "
-                                     "AND batch<>'' ORDER BY batch", (dept,))]
+    batches = dept_batches(dept)
     c1, c2 = st.columns(2)
     course_id = c1.selectbox("Course", list(cmap), format_func=cmap.get, key="exp_course")
     batch = c2.selectbox("Batch", ["All"] + batches, key="exp_batch")
@@ -965,7 +1078,8 @@ def dept_attendance(dept_id, name, d_from, d_to, thr):
     """Per-student attendance for one department over all its closed sessions in a date range."""
     cols = ["Department", "Roll", "Name", "Batch", "Sessions held", "Present", "Attendance %", "Status"]
     sess = q("SELECT id, batch FROM sessions WHERE dept_id=? AND status='closed' "
-             "AND LEFT(start_ts,10) BETWEEN ? AND ?", (dept_id, str(d_from), str(d_to)))
+             "AND COALESCE(NULLIF(slot_date,''), LEFT(start_ts,10)) BETWEEN ? AND ?",
+             (dept_id, str(d_from), str(d_to)))
     stu = q("SELECT id, roll, name, batch FROM students WHERE dept_id=? ORDER BY batch, roll", (dept_id,))
     marks = set()
     if sess:
@@ -1068,21 +1182,58 @@ def page_setup():
     if not dept:
         return
     st.header(f"Setup · {dept_name(dept)}")
-    t_course, t_staff = st.tabs(["Courses & experiments", "Staff"])
+    t_prog, t_course, t_batch, t_staff = st.tabs(
+        ["Programmes & semesters", "Courses & experiments", "Batches", "Staff"])
+    progs = [r["name"] for r in q("SELECT name FROM programmes WHERE dept_id=? ORDER BY name", (dept,))]
+    sems = [r["name"] for r in q("SELECT name FROM semesters WHERE dept_id=? ORDER BY LENGTH(name), name",
+                                 (dept,))]
+    with t_prog:
+        st.caption("Programmes and semesters used for courses and batches. Any found in an uploaded "
+                   "student list are added automatically.")
+        p1, p2 = st.columns(2)
+        with p1:
+            st.subheader("Programmes")
+            st.write(", ".join(progs) if progs else "None yet.")
+            with st.form("addprog", clear_on_submit=True):
+                pn = st.text_input("New programme")
+                if st.form_submit_button("Add programme") and pn.strip():
+                    x("INSERT INTO programmes(dept_id,name) VALUES(?,?) ON CONFLICT DO NOTHING",
+                      (dept, pn.strip()))
+                    st.rerun()
+        with p2:
+            st.subheader("Semesters")
+            st.write(", ".join(sems) if sems else "None yet.")
+            with st.form("addsem", clear_on_submit=True):
+                sn = st.text_input("New semester (e.g. 1, 2 or Sem 3)")
+                if st.form_submit_button("Add semester") and sn.strip():
+                    x("INSERT INTO semesters(dept_id,name) VALUES(?,?) ON CONFLICT DO NOTHING",
+                      (dept, sn.strip()))
+                    st.rerun()
+            if st.button("Add semesters 1 to 8"):
+                for n in range(1, 9):
+                    x("INSERT INTO semesters(dept_id,name) VALUES(?,?) ON CONFLICT DO NOTHING",
+                      (dept, str(n)))
+                st.rerun()
     with t_course:
         with st.form("addcourse", clear_on_submit=True):
             c1, c2 = st.columns(2)
             code, title = c1.text_input("Course code"), c2.text_input("Course title")
+            cprog = c1.selectbox("Programme (optional)", [""] + progs)
+            csem = c2.selectbox("Semester (optional)", [""] + sems)
             if st.form_submit_button("Add course"):
                 if code.strip() and title.strip():
                     try:
-                        x("INSERT INTO courses(dept_id,code,title) VALUES(?,?,?)",
-                          (dept, code.strip(), title.strip()))
+                        x("INSERT INTO courses(dept_id,code,title,programme,semester) VALUES(?,?,?,?,?)",
+                          (dept, code.strip(), title.strip(), cprog, csem))
                         st.rerun()
                     except psycopg2.IntegrityError:
                         st.error("That course code already exists.")
         courses = q("SELECT * FROM courses WHERE dept_id=? ORDER BY code", (dept,))
         if courses:
+            st.dataframe(pd.DataFrame([{"Code": c["code"], "Title": c["title"],
+                                        "Programme": c.get("programme") or "",
+                                        "Semester": c.get("semester") or ""} for c in courses]),
+                         hide_index=True)
             cmap = {c["id"]: f"{c['code']} · {c['title']}" for c in courses}
             cid = st.selectbox("Experiments for", list(cmap), format_func=cmap.get)
             exps = q('SELECT number AS "No", title AS "Title" FROM experiments WHERE course_id=? '
@@ -1098,6 +1249,51 @@ def page_setup():
                     x("INSERT INTO experiments(course_id,number,title) VALUES(?,?,?)", (cid, num, ttl))
                     nxt = num + 1
                 st.rerun()
+    with t_batch:
+        st.caption("Create batches and put students in them. Teachers are linked to batches in the Staff tab.")
+        brows = {r["name"]: r for r in q("SELECT * FROM batches WHERE dept_id=?", (dept,))}
+        counts = {r["batch"]: r["n"] for r in q(
+            "SELECT batch, COUNT(*) AS n FROM students WHERE dept_id=? GROUP BY batch", (dept,))}
+        names = dept_batches(dept)
+        if names:
+            st.dataframe(pd.DataFrame([{"Batch": n, "Programme": brows.get(n, {}).get("programme") or "",
+                                        "Semester": brows.get(n, {}).get("semester") or "",
+                                        "Students": counts.get(n, 0)} for n in names]), hide_index=True)
+        else:
+            st.info("No batches yet.")
+        with st.form("addbatch", clear_on_submit=True):
+            b1, b2, b3 = st.columns(3)
+            bn = b1.text_input("New batch name (e.g. A1)")
+            bprog = b2.selectbox("Programme", [""] + progs)
+            bsem = b3.selectbox("Semester", [""] + sems)
+            if st.form_submit_button("Create batch"):
+                if not bn.strip():
+                    st.error("Enter a batch name.")
+                else:
+                    try:
+                        x("INSERT INTO batches(dept_id,name,programme,semester) VALUES(?,?,?,?)",
+                          (dept, bn.strip(), bprog, bsem))
+                        audit(u["id"], "batch_create", bn.strip())
+                        st.rerun()
+                    except psycopg2.IntegrityError:
+                        st.error("That batch already exists.")
+        if names:
+            st.subheader("Assign students to a batch")
+            tgt = st.selectbox("Batch", names, key="assign_batch")
+            stus = q("SELECT id, roll, name, batch FROM students WHERE dept_id=? ORDER BY roll", (dept,))
+            lab = {r["id"]: f"{r['roll']} · {r['name']}" + (f" (now {r['batch']})" if r["batch"] else "")
+                   for r in stus}
+            picked = st.multiselect("Students", list(lab), format_func=lab.get, key="assign_students")
+            if st.button("Assign to batch") and picked:
+                bp, bs = brows.get(tgt, {}).get("programme") or "", brows.get(tgt, {}).get("semester") or ""
+                with db() as c:
+                    for i in picked:
+                        c.execute("UPDATE students SET batch=?, "
+                                  "programme=CASE WHEN ?<>'' THEN ? ELSE programme END, "
+                                  "semester=CASE WHEN ?<>'' THEN ? ELSE semester END "
+                                  "WHERE id=? AND dept_id=?", (tgt, bp, bp, bs, bs, i, dept))
+                audit(u["id"], "batch_assign", f"{len(picked)} students -> {tgt}")
+                st.success(f"{len(picked)} student(s) assigned to {tgt}.")
     with t_staff:
         staff = q("SELECT id, name, username, role, active FROM users WHERE dept_id=? ORDER BY name", (dept,))
         if staff:
@@ -1126,8 +1322,7 @@ def page_setup():
                        "A teacher with no batch assigned can use every batch in the department.")
             tb = st.selectbox("Teacher", [t["id"] for t in teachers], key="tb_teacher",
                               format_func=lambda i: next(t["name"] for t in teachers if t["id"] == i))
-            all_b = [r["batch"] for r in q("SELECT DISTINCT batch FROM students WHERE dept_id=? "
-                                           "AND batch<>'' ORDER BY batch", (dept,))]
+            all_b = dept_batches(dept)
             pick = st.multiselect("Assigned batches", all_b, key=f"tb_{tb}",
                                   default=[b for b in teacher_batches(tb) if b in all_b])
             if st.button("Save batches"):
@@ -1216,6 +1411,7 @@ def page_admin():
 # -------------------------------------------------------------------- main
 def main():
     init_db()
+    auto_close_expired()
     if "s" not in st.query_params:
         _daily_backup_check(str(date.today()))
     p = st.query_params
