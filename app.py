@@ -15,6 +15,7 @@ import zipfile
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
+from xml.sax.saxutils import escape as xml_escape
 
 import bcrypt
 import pandas as pd
@@ -90,6 +91,13 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS slot TEXT DEFAULT '';
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS late_after_min INTEGER DEFAULT 0;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_closed INTEGER DEFAULT 0;
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS late INTEGER DEFAULT 0;
+ALTER TABLE experiments ADD COLUMN IF NOT EXISTS co TEXT DEFAULT '';
+ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS performed INTEGER DEFAULT 1;
+ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS perf_date TEXT DEFAULT '';
+ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS marks DOUBLE PRECISION;
+ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS grade TEXT DEFAULT '';
+ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS co TEXT DEFAULT '';
+ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS attempt_type TEXT DEFAULT 'Regular';
 """
 
 
@@ -254,7 +262,7 @@ def init_db():
 # ------------------------------------------------- Backblaze B2 (records)
 TABLES = ["departments", "programmes", "semesters", "batches", "users", "students", "courses", "experiments", "sessions",
           "attendance", "experiment_completion", "teacher_batches", "audit_log", "settings"]
-NULL_COLS = {"dept_id", "experiment_id", "closed_ts", "archived_ts", "number", "user_id"}
+NULL_COLS = {"dept_id", "experiment_id", "closed_ts", "archived_ts", "number", "user_id", "marks"}
 
 
 @st.cache_resource
@@ -285,7 +293,8 @@ def session_record(sid):
     s["present"] = q("SELECT st.roll, st.name, st.batch, a.ts, a.method, a.late FROM attendance a "
                      "JOIN students st ON st.id=a.student_id WHERE a.session_id=? ORDER BY st.roll", (sid,))
     s["experiment_completed"] = q(
-        "SELECT st.roll, st.name, ec.completed_ts, ec.remarks FROM experiment_completion ec "
+        "SELECT st.roll, st.name, ec.performed, ec.perf_date, ec.marks, ec.grade, ec.co, "
+        "ec.attempt_type, ec.completed_ts, ec.remarks FROM experiment_completion ec "
         "JOIN students st ON st.id=ec.student_id WHERE ec.session_id=? ORDER BY st.roll", (sid,))
     s["saved_at"] = iso(now())
     return s
@@ -726,40 +735,88 @@ def live_list(sid):
         st.caption("No scans yet.")
 
 
+ATTEMPT_TYPES = ["Regular", "Repeat", "Makeup"]
+
+
+def _txt(v):
+    return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
+
+
 def experiment_panel(s, u):
-    """Mark which present students completed the experiment of this session."""
+    """Per present student: performed Yes/No, date, marks or grade, CO, repeat/makeup flag, remarks."""
     sid = s["id"]
     present = q("SELECT st.id, st.roll, st.name FROM attendance a JOIN students st ON st.id=a.student_id "
                 "WHERE a.session_id=? ORDER BY st.roll", (sid,))
-    done = {r["student_id"] for r in q("SELECT student_id FROM experiment_completion WHERE session_id=?", (sid,))}
-    ids = [r["id"] for r in present]
-    with st.expander(f"Experiment completion · {len(done & set(ids))} of {len(ids)} present marked done"):
-        st.caption(f"Experiment: {s['topic']}. Tick the students who completed it. "
-                   "Only students marked present can be selected.")
+    recs = {r["student_id"]: r for r in q("SELECT * FROM experiment_completion WHERE session_id=?", (sid,))}
+    n_done = sum(1 for p in present if recs.get(p["id"], {}).get("performed") == 1)
+    exp_co = ""
+    if s["experiment_id"]:
+        r = q("SELECT co FROM experiments WHERE id=?", (s["experiment_id"],))
+        exp_co = (r[0]["co"] or "") if r else ""
+    try:
+        default_date = date.fromisoformat(s.get("slot_date") or s["start_ts"][:10])
+    except ValueError:
+        default_date = date.today()
+    with st.expander(f"Experiment records · {n_done} of {len(present)} present performed it"):
+        st.caption(f"Experiment: {s['topic']}. Record each present student's result, then save. "
+                   "For a makeup, first add the student as present under 'Manual attendance changes'.")
         if not present:
             st.info("No students are marked present yet.")
             return
-        label = {r["id"]: f"{r['roll']} · {r['name']}" for r in present}
-        everyone = st.checkbox("All present students completed it", key=f"ec_all_{sid}")
-        chosen = st.multiselect("Completed the experiment", ids, default=[i for i in ids if i in done],
-                                format_func=label.get, disabled=everyone)
-        remark = st.text_input("Remarks (optional)", key=f"ec_rem_{sid}")
-        if st.button("Save experiment completion", key=f"ec_save_{sid}"):
-            keep = set(ids) if everyone else set(chosen)
+        everyone = st.checkbox("Treat students without a saved record as 'performed'", key=f"ec_all_{sid}")
+        rows = []
+        for p in present:
+            r = recs.get(p["id"])
+            pdate = default_date
+            if r and r.get("perf_date"):
+                try:
+                    pdate = date.fromisoformat(r["perf_date"][:10])
+                except ValueError:
+                    pass
+            rows.append({"Roll": p["roll"], "Name": p["name"],
+                         "Performed": bool(r["performed"]) if r else everyone,
+                         "Date": pdate,
+                         "Marks": r["marks"] if r else None,
+                         "Grade": (r.get("grade") or "") if r else "",
+                         "CO": (r.get("co") or "") if r else exp_co,
+                         "Type": (r.get("attempt_type") or "Regular") if r else "Regular",
+                         "Remarks": (r.get("remarks") or "") if r else ""})
+        df = pd.DataFrame(rows, index=[p["id"] for p in present])
+        df["Marks"] = pd.to_numeric(df["Marks"])
+        edited = st.data_editor(
+            df, hide_index=True, disabled=["Roll", "Name"], key=f"ec_ed_{sid}_{int(everyone)}",
+            column_config={
+                "Performed": st.column_config.CheckboxColumn("Performed (Yes/No)"),
+                "Date": st.column_config.DateColumn("Date performed"),
+                "Marks": st.column_config.NumberColumn("Marks", min_value=0.0, step=0.5),
+                "Grade": st.column_config.TextColumn("Grade"),
+                "CO": st.column_config.TextColumn("CO mapping"),
+                "Type": st.column_config.SelectboxColumn("Regular / Repeat / Makeup",
+                                                         options=ATTEMPT_TYPES, required=True),
+                "Remarks": st.column_config.TextColumn("Remarks")})
+        if st.button("Save experiment records", key=f"ec_save_{sid}"):
             with db() as c:
-                for i in keep - done:
-                    c.execute("INSERT INTO experiment_completion(dept_id,session_id,experiment_id,course_id,"
-                              "student_id,teacher_id,completed_ts,remarks) VALUES(?,?,?,?,?,?,?,?) "
-                              "ON CONFLICT DO NOTHING",
-                              (s["dept_id"], sid, s["experiment_id"], s["course_id"], i, u["id"],
-                               iso(now()), remark.strip()))
-                for i in (set(ids) & done) - keep:
-                    c.execute("DELETE FROM experiment_completion WHERE session_id=? AND student_id=?", (sid, i))
-            audit(u["id"], "experiment_completion", f"session {sid}; {len(keep)} of {len(ids)} marked done")
+                for i, r in edited.iterrows():
+                    d = r["Date"]
+                    marks = None if pd.isna(r["Marks"]) else float(r["Marks"])
+                    c.execute(
+                        "INSERT INTO experiment_completion(dept_id,session_id,experiment_id,course_id,"
+                        "student_id,teacher_id,completed_ts,remarks,performed,perf_date,marks,grade,co,"
+                        "attempt_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(session_id,student_id) DO UPDATE SET teacher_id=excluded.teacher_id, "
+                        "completed_ts=excluded.completed_ts, remarks=excluded.remarks, "
+                        "performed=excluded.performed, perf_date=excluded.perf_date, marks=excluded.marks, "
+                        "grade=excluded.grade, co=excluded.co, attempt_type=excluded.attempt_type",
+                        (s["dept_id"], sid, s["experiment_id"], s["course_id"], int(i), u["id"],
+                         iso(now()), _txt(r["Remarks"]), 1 if r["Performed"] else 0,
+                         "" if d is None or pd.isna(d) else str(d)[:10], marks, _txt(r["Grade"]),
+                         _txt(r["CO"]), r["Type"] if r["Type"] in ATTEMPT_TYPES else "Regular"))
+            n_perf = int(edited["Performed"].sum())
+            audit(u["id"], "experiment_completion", f"session {sid}; {n_perf} of {len(edited)} performed")
             if s["status"] == "closed":
                 archive_session(sid)   # keep the Backblaze record in step
-            st.session_state.flash = ("success", f"Experiment completion saved: {len(keep)} of "
-                                                 f"{len(ids)} present students marked done.")
+            st.session_state.flash = ("success", f"Experiment records saved: {n_perf} of {len(edited)} "
+                                                 "present students performed it.")
             st.rerun()
 
 
@@ -842,12 +899,18 @@ def page_session():
         label = {r["id"]: f"{r['roll']} · {r['name']}" for r in sts}
         add = st.multiselect("Mark present", [i for i in label if i not in present], format_func=label.get)
         rem = st.multiselect("Remove from present", [i for i in label if i in present], format_func=label.get)
+        late_ids = {r["student_id"] for r in q("SELECT student_id FROM attendance WHERE session_id=? "
+                                                "AND late=1", (sid,))}
+        clr = st.multiselect("Override: clear the late flag", [i for i in label if i in late_ids],
+                             format_func=label.get)
         reason = st.text_input("Reason" + (" (required, session is closed)" if s["status"] == "closed" else ""))
         if st.button("Apply changes"):
             if s["status"] == "closed" and not reason.strip():
                 st.error("A reason is required to change a closed session.")
-            elif add or rem:
+            elif add or rem or clr:
                 with db() as c:
+                    for i in clr:
+                        c.execute("UPDATE attendance SET late=0 WHERE session_id=? AND student_id=?", (sid, i))
                     for i in add:
                         c.execute("INSERT INTO attendance(session_id,student_id,ts,method) "
                                   "VALUES(?,?,?,'Manual') ON CONFLICT DO NOTHING", (sid, i, iso(now())))
@@ -855,10 +918,20 @@ def page_session():
                         c.execute("DELETE FROM attendance WHERE session_id=? AND student_id=?", (sid, i))
                         c.execute("DELETE FROM experiment_completion WHERE session_id=? AND student_id=?",
                                   (sid, i))
-                audit(u["id"], "manual_edit", f"session {sid}; +{len(add)} -{len(rem)}; {reason.strip()}")
+                audit(u["id"], "manual_edit", f"session {sid}; +{len(add)} -{len(rem)} late-cleared {len(clr)}; "
+                                           f"{reason.strip()}")
                 if s["status"] == "closed":
                     archive_session(sid)   # keep the Backblaze record in step
                 st.rerun()
+
+    with st.expander("Edit history (who changed what, and why)"):
+        hist = q('SELECT a.ts AS "Time", COALESCE(u.name, \'System\') AS "By", a.action AS "Action", '
+                 'a.detail AS "Detail" FROM audit_log a LEFT JOIN users u ON u.id=a.user_id '
+                 "WHERE a.detail=? OR a.detail LIKE ? ORDER BY a.id", (f"session {sid}", f"session {sid};%"))
+        if hist:
+            st.dataframe(pd.DataFrame(hist), hide_index=True)
+        else:
+            st.caption("No logged actions yet.")
 
 
 def page_students():
@@ -931,11 +1004,161 @@ def page_reports():
     if not dept:
         return
     st.header(f"Reports · {dept_name(dept)}")
-    t_att, t_exp = st.tabs(["Attendance", "Experiment completion"])
+    t_att, t_exp, t_dept, t_sem = st.tabs(
+        ["Attendance", "Experiment completion", "Department summary", "Semester report (NAAC)"])
     with t_att:
         attendance_report(dept)
     with t_exp:
         experiment_report(dept)
+    with t_dept:
+        department_summary(dept)
+    with t_sem:
+        semester_report(dept)
+
+
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+ATT_COLS = ["Roll", "Name", "Batch", "Sessions held", "Present", "Late arrivals", "Attendance %", "Status"]
+
+
+def excel_bytes(sheets):
+    """sheets: list of (sheet name, DataFrame)."""
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        for name, df in sheets:
+            df.to_excel(w, sheet_name=name[:31], index=False)
+    return buf.getvalue()
+
+
+def _pdf_fonts():
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    for reg, bold in [("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                       "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+                      ("/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf")]:
+        if os.path.exists(reg) and os.path.exists(bold):
+            try:
+                pdfmetrics.registerFont(TTFont("LabFont", reg))
+                pdfmetrics.registerFont(TTFont("LabFont-Bold", bold))
+                return "LabFont", "LabFont-Bold"
+            except Exception:
+                pass
+    return "Helvetica", "Helvetica-Bold"
+
+
+def pdf_bytes(title, meta, sections, signatories=None):
+    """A4 landscape PDF: title, meta lines, one table per (heading, DataFrame), optional signatory block."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    f, fb = _pdf_fonts()
+    esc = lambda v: xml_escape(_txt(v))
+    h1 = ParagraphStyle("h1", fontName=fb, fontSize=15, leading=18, spaceAfter=4)
+    h2 = ParagraphStyle("h2", fontName=fb, fontSize=11, leading=14, spaceBefore=10, spaceAfter=4)
+    body = ParagraphStyle("body", fontName=f, fontSize=8.5, leading=11)
+    cell = ParagraphStyle("cell", fontName=f, fontSize=7.5, leading=9)
+    cellb = ParagraphStyle("cellb", parent=cell, fontName=fb)
+    buf = io.BytesIO()
+    page = landscape(A4)
+    doc = SimpleDocTemplate(buf, pagesize=page, leftMargin=12 * mm, rightMargin=12 * mm,
+                            topMargin=12 * mm, bottomMargin=14 * mm, title=title)
+
+    def footer(canv, d):
+        canv.saveState()
+        canv.setFont(f, 7)
+        canv.drawString(12 * mm, 8 * mm, f"Generated {iso(now())}")
+        canv.drawRightString(page[0] - 12 * mm, 8 * mm, f"Page {d.page}")
+        canv.restoreState()
+
+    story = [Paragraph(esc(title), h1)] + [Paragraph(esc(m), body) for m in meta]
+    for heading, df in sections:
+        story.append(Paragraph(esc(heading), h2))
+        if df is None or df.empty:
+            story.append(Paragraph("No data.", body))
+            continue
+        cols = list(df.columns)
+        data = [[Paragraph(esc(c), cellb) for c in cols]]
+        for row in df.itertuples(index=False):
+            data.append([Paragraph(esc(v), cell) for v in row])
+        lens = [max([len(str(c))] + [min(len(_txt(v)), 40) for v in df.iloc[:, j]]) + 2
+                for j, c in enumerate(cols)]
+        widths = [doc.width * n / sum(lens) for n in lens]
+        t = Table(data, colWidths=widths, repeatRows=1)
+        t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E8ECF1")),
+                               ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+                               ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                               ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+                                [colors.white, colors.HexColor("#F7F8FA")])]))
+        story.append(t)
+    if signatories:
+        sig = Table([[[Paragraph("______________________________", body),
+                       Paragraph(esc(nm) or "&nbsp;", ParagraphStyle("sn", parent=body, fontName=fb)),
+                       Paragraph(esc(lab), body), Paragraph("Date:", body)]
+                      for lab, nm in signatories]], colWidths=[doc.width / len(signatories)] * len(signatories))
+        sig.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
+        story.append(KeepTogether([Spacer(1, 22 * mm), sig]))
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return buf.getvalue()
+
+
+def pdf_export(key, filename, title, meta, sections, signatories=None):
+    """Prepare-then-download PDF (the file is only built when asked for)."""
+    sig = hashlib.md5((title + "|".join(meta) + str(signatories)
+                       + "|".join(h + d.to_csv(index=False) for h, d in sections)).encode()).hexdigest()
+    if st.button("Prepare PDF", key=f"pdfb_{key}"):
+        try:
+            st.session_state[f"pdf_{key}"] = (sig, pdf_bytes(title, meta, sections, signatories))
+        except ImportError:
+            st.error("PDF export needs the 'reportlab' package. Add it to requirements.txt.")
+    got = st.session_state.get(f"pdf_{key}")
+    if got and got[0] == sig:
+        st.download_button("Download PDF", got[1], filename, "application/pdf", key=f"pdfd_{key}")
+
+
+def calc_attendance(dept, course_ids, batch, d_from, d_to, thr, stu=None):
+    """Closed sessions in the range for the given courses (None = all) -> (sessions, students, summary)."""
+    sql = ("SELECT * FROM sessions WHERE dept_id=? AND status='closed' "
+           "AND COALESCE(NULLIF(slot_date,''), LEFT(start_ts,10)) BETWEEN ? AND ?")
+    args = [dept, str(d_from), str(d_to)]
+    if course_ids is not None:
+        if not course_ids:
+            return [], [], pd.DataFrame(columns=ATT_COLS)
+        sql += " AND course_id IN (%s)" % ",".join("?" * len(course_ids))
+        args += list(course_ids)
+    sess = q(sql + " ORDER BY start_ts", args)
+    if batch != "All":
+        sess = [x_ for x_ in sess if x_["batch"] in ("All", batch)]
+    if stu is None:
+        stu = q("SELECT * FROM students WHERE dept_id=? " + ("" if batch == "All" else "AND LOWER(batch)=LOWER(?) ")
+                + "ORDER BY batch, roll", (dept,) if batch == "All" else (dept, batch))
+    arows = []
+    if sess:
+        arows = q("SELECT session_id, student_id, late FROM attendance WHERE session_id IN (%s)"
+                  % ",".join("?" * len(sess)), [x_["id"] for x_ in sess])
+    marks = {(a_["session_id"], a_["student_id"]) for a_ in arows}
+    late_marks = {(a_["session_id"], a_["student_id"]) for a_ in arows if a_["late"]}
+    rows = []
+    for r in stu:
+        mine = [x_ for x_ in sess if x_["batch"] == "All" or x_["batch"].lower() == r["batch"].lower()]
+        pres = sum((x_["id"], r["id"]) in marks for x_ in mine)
+        pct = round(100 * pres / len(mine), 1) if mine else 0.0
+        rows.append({"Roll": r["roll"], "Name": r["name"], "Batch": r["batch"],
+                     "Sessions held": len(mine), "Present": pres,
+                     "Late arrivals": sum((x_["id"], r["id"]) in late_marks for x_ in mine),
+                     "Attendance %": pct, "Status": "Below threshold" if mine and pct < thr else "OK"})
+    return sess, stu, pd.DataFrame(rows, columns=ATT_COLS)
+
+
+def _avg_pct(df):
+    held = df[df["Sessions held"] > 0]
+    return round(float(held["Attendance %"].mean()), 1) if len(held) else 0.0
+
+
+def batch_summary(sdf):
+    rows = [{"Batch": b or "(none)", "Students": len(g), "Avg attendance %": _avg_pct(g),
+             "Below threshold": int((g["Status"] == "Below threshold").sum())} for b, g in sdf.groupby("Batch")]
+    return pd.DataFrame(rows, columns=["Batch", "Students", "Avg attendance %", "Below threshold"])
 
 
 def attendance_report(dept):
@@ -953,33 +1176,35 @@ def attendance_report(dept):
     thr = st.number_input("Defaulter threshold (%)", 0, 100, 75)
     st.caption("Only closed (submitted) sessions are counted.")
 
-    sess = q("SELECT * FROM sessions WHERE dept_id=? AND course_id=? AND status='closed' "
-             "AND COALESCE(NULLIF(slot_date,''), LEFT(start_ts,10)) BETWEEN ? AND ? ORDER BY start_ts",
-             (dept, course_id, str(d_from), str(d_to)))
-    if batch != "All":
-        sess = [s for s in sess if s["batch"] in ("All", batch)]
-    stu = q("SELECT * FROM students WHERE dept_id=? " + ("" if batch == "All" else "AND LOWER(batch)=LOWER(?) ")
-            + "ORDER BY batch, roll", (dept,) if batch == "All" else (dept, batch))
+    sess, stu, sdf = calc_attendance(dept, [course_id], batch, d_from, d_to, thr)
     if not sess or not stu:
         st.info("No closed sessions or students match these filters.")
         return
-    arows = q("SELECT session_id, student_id, late FROM attendance WHERE session_id IN (%s)"
-              % ",".join("?" * len(sess)), [s["id"] for s in sess])
-    marks = {(a["session_id"], a["student_id"]) for a in arows}
-    late_marks = {(a["session_id"], a["student_id"]) for a in arows if a["late"]}
-    summary = []
-    for r in stu:
-        mine = [s for s in sess if s["batch"] == "All" or s["batch"].lower() == r["batch"].lower()]
-        pres = sum((s["id"], r["id"]) in marks for s in mine)
-        pct = round(100 * pres / len(mine), 1) if mine else 0.0
-        summary.append({"Roll": r["roll"], "Name": r["name"], "Batch": r["batch"],
-                        "Sessions held": len(mine), "Present": pres,
-                        "Late arrivals": sum((s["id"], r["id"]) in late_marks for s in mine),
-                        "Attendance %": pct,
-                        "Status": "Below threshold" if mine and pct < thr else "OK"})
-    sdf = pd.DataFrame(summary)
-    st.metric("Students below threshold", int((sdf["Status"] == "Below threshold").sum()))
-    st.dataframe(sdf, hide_index=True)
+    dfl = sdf[sdf["Status"] == "Below threshold"]
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Sessions counted", len(sess))
+    m2.metric("Students", len(sdf))
+    m3.metric("Below threshold", len(dfl))
+    bsum = batch_summary(sdf)
+    crows = []
+    for c in courses:
+        s2, _, d2 = calc_attendance(dept, [c["id"]], batch, d_from, d_to, thr, stu=stu)
+        if s2:
+            crows.append({"Course": cmap[c["id"]], "Sessions held": len(s2), "Avg attendance %": _avg_pct(d2),
+                          "Below threshold": int((d2["Status"] == "Below threshold").sum())})
+    csum = pd.DataFrame(crows, columns=["Course", "Sessions held", "Avg attendance %", "Below threshold"])
+    t_stu, t_def, t_bat, t_crs = st.tabs(["By student", "Defaulters", "By batch", "By course"])
+    with t_stu:
+        st.dataframe(sdf, hide_index=True)
+    with t_def:
+        if len(dfl):
+            st.dataframe(dfl, hide_index=True)
+        else:
+            st.success("No student is below the threshold.")
+    with t_bat:
+        st.dataframe(bsum, hide_index=True)
+    with t_crs:
+        st.dataframe(csum, hide_index=True)
     detail = pd.DataFrame(q(
         'SELECT s.id AS "Session", COALESCE(NULLIF(s.slot_date,\'\'), LEFT(s.start_ts,10)) AS "Date", '
         's.slot AS "Slot", s.topic AS "Experiment", s.batch AS "Batch", '
@@ -987,19 +1212,214 @@ def attendance_report(dept):
         "CASE WHEN a.late=1 THEN 'Yes' ELSE '' END AS \"Late\" FROM attendance a "
         "JOIN sessions s ON s.id=a.session_id JOIN students st ON st.id=a.student_id "
         "WHERE s.id IN (%s) ORDER BY s.start_ts, st.roll" % ",".join("?" * len(sess)),
-        [s["id"] for s in sess]))
-    buf = io.BytesIO()
-    about = pd.DataFrame({"Item": ["College report", "Department", "Course", "Batch", "From", "To",
+        [x_["id"] for x_ in sess]))
+    about = pd.DataFrame({"Item": ["Report", "Department", "Course", "Batch", "From", "To", "Threshold (%)",
                                    "Sessions counted", "Generated"],
-                          "Value": ["Lab attendance", dept_name(dept), cmap[course_id], batch,
-                                    str(d_from), str(d_to), len(sess), iso(now())]})
-    with pd.ExcelWriter(buf, engine="openpyxl") as w:
-        about.to_excel(w, "About", index=False)
-        sdf.to_excel(w, "Summary", index=False)
-        detail.to_excel(w, "Detail", index=False)
-    st.download_button("Download Excel report", buf.getvalue(),
-                       f"attendance_{dept_name(dept)}_{d_from}_{d_to}.xlsx",
-                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                          "Value": ["Lab attendance", dept_name(dept), cmap[course_id], batch, str(d_from),
+                                    str(d_to), thr, len(sess), iso(now())]})
+    base = f"attendance_{dept_name(dept)}_{d_from}_{d_to}"
+    st.download_button("Download Excel report",
+                       excel_bytes([("About", about), ("Summary", sdf), ("Defaulters", dfl),
+                                    ("By batch", bsum), ("By course", csum), ("Detail", detail)]),
+                       base + ".xlsx", XLSX)
+    pdf_export("att", base + ".pdf", "Lab Attendance Report",
+               [f"Department: {dept_name(dept)}", f"Course: {cmap[course_id]}  ·  Batch: {batch}",
+                f"Period: {d_from} to {d_to}  ·  Defaulter threshold: {thr}%  ·  Sessions counted: {len(sess)}"],
+               [("Defaulters (below threshold)", dfl), ("By batch", bsum), ("By course", csum),
+                ("Student-wise attendance", sdf)])
+
+
+def department_summary(dept):
+    name = dept_name(dept)
+    c1, c2, c3 = st.columns(3)
+    d_from = c1.date_input("From", date.today() - timedelta(days=120), key="ds_from")
+    d_to = c2.date_input("To", date.today(), key="ds_to")
+    thr = c3.number_input("Defaulter threshold (%)", 0, 100, 75, key="ds_thr")
+    df, n_sess = dept_attendance(dept, name, d_from, d_to, thr)
+    if df.empty:
+        st.info("No students in this department yet.")
+        return
+    rng = (str(d_from), str(d_to))
+    comp = q("SELECT COUNT(*) AS n FROM experiment_completion WHERE dept_id=? AND performed=1 AND "
+             "COALESCE(NULLIF(perf_date,''), LEFT(completed_ts,10)) BETWEEN ? AND ?", (dept, *rng))[0]["n"]
+    below = df[df["Status"] == "Below threshold"]
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Students", len(df))
+    m2.metric("Sessions held", n_sess)
+    m3.metric("Avg attendance", f"{_avg_pct(df)}%")
+    m4.metric("Below threshold", len(below))
+    m5.metric("Experiments performed", comp)
+    courses = q("SELECT * FROM courses WHERE dept_id=? ORDER BY code", (dept,))
+    allstu = q("SELECT * FROM students WHERE dept_id=? ORDER BY batch, roll", (dept,))
+    planned = {r["course_id"]: r["n"] for r in q(
+        "SELECT course_id, COUNT(*) AS n FROM experiments GROUP BY course_id")}
+    done = {r["course_id"]: r["n"] for r in q(
+        "SELECT course_id, COUNT(*) AS n FROM experiment_completion WHERE dept_id=? AND performed=1 AND "
+        "COALESCE(NULLIF(perf_date,''), LEFT(completed_ts,10)) BETWEEN ? AND ? GROUP BY course_id",
+        (dept, *rng))}
+    crows = []
+    for c in courses:
+        s2, _, d2 = calc_attendance(dept, [c["id"]], "All", d_from, d_to, thr, stu=allstu)
+        crows.append({"Course": f"{c['code']} · {c['title']}", "Programme": c.get("programme") or "",
+                      "Semester": c.get("semester") or "", "Sessions held": len(s2),
+                      "Avg attendance %": _avg_pct(d2) if s2 else 0.0,
+                      "Below threshold": int((d2["Status"] == "Below threshold").sum()) if s2 else 0,
+                      "Experiments planned": planned.get(c["id"], 0),
+                      "Student completions": done.get(c["id"], 0)})
+    csum = pd.DataFrame(crows)
+    bsum = batch_summary(df)
+    st.subheader("By course")
+    st.dataframe(csum, hide_index=True)
+    st.subheader("By batch")
+    st.dataframe(bsum, hide_index=True)
+    st.subheader("Defaulters")
+    if len(below):
+        st.dataframe(below.drop(columns="Department"), hide_index=True)
+    else:
+        st.success("No student is below the threshold.")
+    about = pd.DataFrame({"Item": ["Report", "Department", "From", "To", "Threshold (%)", "Generated"],
+                          "Value": ["Department summary", name, str(d_from), str(d_to), thr, iso(now())]})
+    base = f"department_summary_{name}_{d_from}_{d_to}"
+    st.download_button("Download Excel", excel_bytes([("About", about), ("By course", csum), ("By batch", bsum),
+                                                      ("Defaulters", below), ("All students", df)]),
+                       base + ".xlsx", XLSX)
+    pdf_export("dept", base + ".pdf", f"Department Summary · {name}",
+               [f"Period: {d_from} to {d_to}  ·  Threshold: {thr}%",
+                f"Students: {len(df)}  ·  Sessions held: {n_sess}  ·  Average attendance: {_avg_pct(df)}%  ·  "
+                f"Below threshold: {len(below)}  ·  Experiments performed: {comp}"],
+               [("By course", csum), ("By batch", bsum), ("Defaulters", below.drop(columns="Department"))])
+
+
+def semester_report(dept):
+    """NAAC-ready report for one programme and semester, with date range and signatory block."""
+    name = dept_name(dept)
+    progs = [r["name"] for r in q("SELECT name FROM programmes WHERE dept_id=? ORDER BY name", (dept,))]
+    sems = [r["name"] for r in q("SELECT name FROM semesters WHERE dept_id=? ORDER BY LENGTH(name), name",
+                                 (dept,))]
+    if not progs or not sems:
+        st.info("Add programmes and semesters under Setup, and link courses and students to them first.")
+        return
+    c1, c2, c3 = st.columns(3)
+    prog = c1.selectbox("Programme", progs, key="sr_prog")
+    sem = c2.selectbox("Semester", sems, key="sr_sem")
+    batch = c3.selectbox("Batch", ["All"] + dept_batches(dept), key="sr_batch")
+    c4, c5, c6, c7 = st.columns(4)
+    d_from = c4.date_input("From", date.today() - timedelta(days=120), key="sr_from")
+    d_to = c5.date_input("To", date.today(), key="sr_to")
+    thr = c6.number_input("Defaulter threshold (%)", 0, 100, 75, key="sr_thr")
+    y = date.today().year if date.today().month >= 6 else date.today().year - 1
+    acad = c7.text_input("Academic year", f"{y}-{str(y + 1)[2:]}", key="sr_acad")
+    college = st.text_input("Institution name", get_setting("college_name", ""), key="sr_college")
+    st.markdown("**Signatory block**")
+    labels = [("Lab Coordinator", "sig_coord"), ("Head of Department", "sig_hod"), ("Principal", "sig_principal")]
+    sc = st.columns(3)
+    sig_names = [col.text_input(lab, get_setting(f"{k}_{dept}", ""), key=f"sr_{k}_{dept}")
+                 for col, (lab, k) in zip(sc, labels)]
+    if st.button("Remember signatory names", key="sr_save_sig"):
+        for (lab, k), nm in zip(labels, sig_names):
+            set_setting(f"{k}_{dept}", nm.strip())
+        st.success("Saved.")
+
+    cs = q("SELECT * FROM courses WHERE dept_id=? AND LOWER(programme)=LOWER(?) AND LOWER(semester)=LOWER(?) "
+           "ORDER BY code", (dept, prog, sem))
+    if not cs:
+        st.info("No courses are linked to this programme and semester. Set the programme and semester "
+                "on courses under Setup → Courses.")
+        return
+    stu = q("SELECT * FROM students WHERE dept_id=? AND LOWER(programme)=LOWER(?) AND LOWER(semester)=LOWER(?) "
+            + ("" if batch == "All" else "AND LOWER(batch)=LOWER(?) ") + "ORDER BY batch, roll",
+            (dept, prog, sem) if batch == "All" else (dept, prog, sem, batch))
+    if not stu:
+        st.info("No students have this programme and semester.")
+        return
+    cids = [c["id"] for c in cs]
+    sess, _, sdf = calc_attendance(dept, cids, batch, d_from, d_to, thr, stu=stu)
+    ph = ",".join("?" * len(cids))
+    exps = q(f"SELECT id, course_id, number, title FROM experiments WHERE course_id IN ({ph}) "
+             "ORDER BY course_id, number, id", cids)
+    code_of = {c["id"]: c["code"] for c in cs}
+    elabel = {e["id"]: f"{code_of[e['course_id']]} " + (f"E{e['number']}" if e["number"] else e["title"])
+              for e in exps}
+    sid_set = {r["id"] for r in stu}
+    got = {}
+    for r in q(f"SELECT student_id, experiment_id FROM experiment_completion WHERE performed=1 AND "
+               f"course_id IN ({ph}) AND experiment_id IS NOT NULL AND "
+               "COALESCE(NULLIF(perf_date,''), LEFT(completed_ts,10)) BETWEEN ? AND ?",
+               cids + [str(d_from), str(d_to)]):
+        if r["student_id"] in sid_set:
+            got.setdefault(r["student_id"], set()).add(r["experiment_id"])
+    by_roll = {r["roll"]: r["id"] for r in stu}
+    done_n, pend_n, pend_txt, pct = [], [], [], []
+    for roll in sdf["Roll"]:
+        mine = got.get(by_roll[roll], set()) & set(elabel)
+        pend = [lab for e, lab in elabel.items() if e not in mine]
+        done_n.append(len(mine))
+        pend_n.append(len(pend))
+        pend_txt.append(", ".join(pend))
+        pct.append(round(100 * len(mine) / len(elabel), 1) if elabel else 0.0)
+    sdf = sdf.assign(**{"Experiments done": done_n, "Experiments planned": len(elabel),
+                        "Experiment completion %": pct, "Pending": pend_n, "Pending experiments": pend_txt})
+    crows = []
+    for c in cs:
+        s2 = [x_ for x_ in sess if x_["course_id"] == c["id"]]
+        _, _, d2 = calc_attendance(dept, [c["id"]], batch, d_from, d_to, thr, stu=stu)
+        ce = [e["id"] for e in exps if e["course_id"] == c["id"]]
+        comp = [round(100 * len(got.get(i, set()) & set(ce)) / len(ce), 1) for i in sid_set] if ce else []
+        crows.append({"Course code": c["code"], "Course title": c["title"], "Experiments planned": len(ce),
+                      "Sessions held": len(s2), "Avg attendance %": _avg_pct(d2) if s2 else 0.0,
+                      "Below threshold": int((d2["Status"] == "Below threshold").sum()) if s2 else 0,
+                      "Avg experiment completion %": round(sum(comp) / len(comp), 1) if comp else 0.0})
+    csum = pd.DataFrame(crows)
+    dfl = sdf[sdf["Status"] == "Below threshold"]
+    pend_df = sdf[sdf["Pending"] > 0][["Roll", "Name", "Batch", "Pending", "Pending experiments"]]
+    recs = pd.DataFrame(q(
+        f'SELECT st.roll AS "Roll", st.name AS "Name", c.code AS "Course", s.topic AS "Experiment", '
+        "CASE WHEN ec.performed=1 THEN 'Yes' ELSE 'No' END AS \"Performed\", "
+        'COALESCE(NULLIF(ec.perf_date,\'\'), LEFT(ec.completed_ts,10)) AS "Date", ec.marks AS "Marks", '
+        'ec.grade AS "Grade", ec.co AS "CO", ec.attempt_type AS "Type", ec.remarks AS "Remarks" '
+        "FROM experiment_completion ec JOIN students st ON st.id=ec.student_id "
+        "JOIN sessions s ON s.id=ec.session_id JOIN courses c ON c.id=ec.course_id "
+        f"WHERE ec.course_id IN ({ph}) AND COALESCE(NULLIF(ec.perf_date,''), LEFT(ec.completed_ts,10)) "
+        "BETWEEN ? AND ? ORDER BY st.roll, c.code, s.start_ts", cids + [str(d_from), str(d_to)]))
+    if len(recs) and batch != "All":
+        recs = recs[recs["Roll"].isin(set(sdf["Roll"]))]
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Courses", len(cs))
+    m2.metric("Students", len(sdf))
+    m3.metric("Sessions held", len(sess))
+    m4.metric("Below threshold", len(dfl))
+    st.subheader("Course-wise summary")
+    st.dataframe(csum, hide_index=True)
+    st.subheader("Student-wise")
+    st.dataframe(sdf, hide_index=True)
+    st.subheader("Defaulters")
+    st.dataframe(dfl[ATT_COLS], hide_index=True) if len(dfl) else st.success("No student is below the threshold.")
+    st.subheader("Pending experiments")
+    st.dataframe(pend_df, hide_index=True) if len(pend_df) else st.success("No pending experiments.")
+
+    meta = [college.strip() or "(Institution name not set)",
+            f"Department: {name}  ·  Programme: {prog}  ·  Semester: {sem}  ·  Batch: {batch}",
+            f"Academic year: {acad}  ·  Period: {d_from} to {d_to}  ·  Defaulter threshold: {thr}%",
+            f"Courses covered: {', '.join(c['code'] for c in cs)}  ·  Sessions held: {len(sess)}"]
+    sigs = [(lab, nm) for (lab, _), nm in zip(labels, sig_names)]
+    about = pd.DataFrame({"Item": ["Report", "Institution", "Department", "Programme", "Semester", "Batch",
+                                   "Academic year", "From", "To", "Threshold (%)", "Generated"],
+                          "Value": ["Semester lab attendance & experiment report (NAAC)", college, name, prog,
+                                    sem, batch, acad, str(d_from), str(d_to), thr, iso(now())]})
+    sig_df = pd.DataFrame({"Role": [l for l, _ in sigs], "Name": [n for _, n in sigs],
+                           "Signature": "", "Date": ""})
+    base = f"semester_report_{name}_{prog}_sem{sem}_{d_from}_{d_to}".replace(" ", "_")
+    st.download_button("Download Excel (NAAC report)",
+                       excel_bytes([("About", about), ("Course summary", csum), ("Student-wise", sdf),
+                                    ("Defaulters", dfl[ATT_COLS]), ("Pending experiments", pend_df),
+                                    ("Experiment records", recs), ("Signatories", sig_df)]),
+                       base + ".xlsx", XLSX)
+    pdf_export("sem", base + ".pdf", "Semester Lab Attendance & Experiment Report", meta,
+               [("Course-wise summary", csum), ("Defaulters (below threshold)", dfl[ATT_COLS]),
+                ("Pending experiments", pend_df),
+                ("Student-wise attendance and experiments", sdf.drop(columns="Pending experiments"))],
+               signatories=sigs)
 
 
 def experiment_report(dept):
@@ -1021,7 +1441,7 @@ def experiment_report(dept):
         st.info("No students match these filters.")
         return
     done = q("SELECT ec.student_id, ec.experiment_id, s.topic FROM experiment_completion ec "
-             "JOIN sessions s ON s.id=ec.session_id WHERE ec.course_id=?", (course_id,))
+             "JOIN sessions s ON s.id=ec.session_id WHERE ec.course_id=? AND ec.performed=1", (course_id,))
     got, other_name = {}, {}
     for r in done:   # experiments chosen from the list are keyed by id, typed topics by their text
         key = r["experiment_id"] if r["experiment_id"] else ("t", r["topic"].strip().lower())
@@ -1062,16 +1482,29 @@ def experiment_report(dept):
     st.dataframe(edf, hide_index=True)
     st.subheader("By student")
     st.dataframe(sdf, hide_index=True)
-    buf = io.BytesIO()
-    about = pd.DataFrame({"Item": ["College report", "Department", "Course", "Batch", "Generated"],
+    rec_rows = [r for r in q(
+        'SELECT ec.student_id AS sid, st.roll AS "Roll", st.name AS "Name", st.batch AS "Batch", '
+        's.topic AS "Experiment", CASE WHEN ec.performed=1 THEN \'Yes\' ELSE \'No\' END AS "Performed", '
+        'COALESCE(NULLIF(ec.perf_date,\'\'), LEFT(ec.completed_ts,10)) AS "Date", ec.marks AS "Marks", '
+        'ec.grade AS "Grade", ec.co AS "CO", ec.attempt_type AS "Type", ec.remarks AS "Remarks" '
+        "FROM experiment_completion ec JOIN students st ON st.id=ec.student_id "
+        "JOIN sessions s ON s.id=ec.session_id WHERE ec.course_id=? ORDER BY st.roll, s.start_ts",
+        (course_id,)) if r["sid"] in stu_ids]
+    recs = pd.DataFrame(rec_rows, columns=["sid", "Roll", "Name", "Batch", "Experiment", "Performed", "Date",
+                                           "Marks", "Grade", "CO", "Type", "Remarks"]).drop(columns="sid")
+    st.subheader("Detailed records (date, marks/grade, CO, repeat/makeup, remarks)")
+    st.dataframe(recs, hide_index=True)
+    about = pd.DataFrame({"Item": ["Report", "Department", "Course", "Batch", "Generated"],
                           "Value": ["Experiment completion", dept_name(dept), cmap[course_id], batch, iso(now())]})
-    with pd.ExcelWriter(buf, engine="openpyxl") as w:
-        about.to_excel(w, sheet_name="About", index=False)
-        edf.to_excel(w, sheet_name="By experiment", index=False)
-        sdf.to_excel(w, sheet_name="By student", index=False)
-    st.download_button("Download experiment report (Excel)", buf.getvalue(),
-                       f"experiments_{dept_name(dept)}_{date.today()}.xlsx",
-                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    base = f"experiments_{dept_name(dept)}_{date.today()}"
+    st.download_button("Download experiment report (Excel)",
+                       excel_bytes([("About", about), ("By experiment", edf), ("By student", sdf),
+                                    ("Records", recs)]), base + ".xlsx", XLSX)
+    pdf_export("exp", base + ".pdf", "Experiment Completion Report",
+               [f"Department: {dept_name(dept)}", f"Course: {cmap[course_id]}  ·  Batch: {batch}"],
+               [("By experiment", edf), ("By student", sdf.drop(columns="Pending experiments")),
+                ("Pending experiments per student",
+                 sdf[sdf["Pending"] > 0][["Roll", "Name", "Batch", "Pending", "Pending experiments"]])])
 
 
 def dept_attendance(dept_id, name, d_from, d_to, thr):
@@ -1115,7 +1548,7 @@ def page_college():
         df, n_sess = dept_attendance(d["id"], d["name"], d_from, d_to, thr)
         held = df[df["Sessions held"] > 0]
         comp = q("SELECT COUNT(*) AS n, COUNT(DISTINCT session_id) AS sessions FROM experiment_completion "
-                 "WHERE dept_id=? AND LEFT(completed_ts,10) BETWEEN ? AND ?",
+                 "WHERE dept_id=? AND performed=1 AND LEFT(completed_ts,10) BETWEEN ? AND ?",
                  (d["id"], str(d_from), str(d_to)))[0]
         teachers = q("SELECT COUNT(*) AS n FROM users WHERE dept_id=? AND role='teacher' AND active=1",
                      (d["id"],))[0]["n"]
@@ -1139,7 +1572,7 @@ def page_college():
                  'COUNT(*) AS "Students completed", COUNT(DISTINCT ec.session_id) AS "Sessions" '
                  "FROM experiment_completion ec JOIN sessions s ON s.id=ec.session_id "
                  "JOIN courses c ON c.id=ec.course_id JOIN departments d ON d.id=ec.dept_id "
-                 "WHERE LEFT(ec.completed_ts,10) BETWEEN ? AND ? "
+                 "WHERE ec.performed=1 AND LEFT(ec.completed_ts,10) BETWEEN ? AND ? "
                  "GROUP BY d.name, c.code, s.topic ORDER BY d.name, c.code, s.topic",
                  (str(d_from), str(d_to)))
     edf = pd.DataFrame(exp_rows, columns=["Department", "Course", "Experiment", "Students completed", "Sessions"])
@@ -1147,6 +1580,11 @@ def page_college():
     t_dep, t_stu, t_exp = st.tabs(["Departments", "Students", "Experiments"])
     with t_dep:
         st.dataframe(dsum, hide_index=True)
+        g1, g2 = st.columns(2)
+        g1.caption("Average attendance % by department")
+        g1.bar_chart(dsum.set_index("Department")[["Avg attendance %"]])
+        g2.caption("Students below threshold by department")
+        g2.bar_chart(dsum.set_index("Department")[["Below threshold"]])
     with t_stu:
         f1, f2 = st.columns(2)
         fd = f1.selectbox("Department", ["All"] + [d["name"] for d in depts], key="col_fdept")
@@ -1174,6 +1612,11 @@ def page_college():
     st.download_button("Download all-college report (Excel)", buf.getvalue(),
                        f"college_report_{d_from}_{d_to}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    pdf_export("college", f"college_report_{d_from}_{d_to}.pdf", "All-College Lab Report",
+               [get_setting("college_name", ""), f"Period: {d_from} to {d_to}  ·  Defaulter threshold: {thr}%"],
+               [("Department summary", dsum),
+                ("Defaulters (below threshold)", allstu[allstu["Status"] == "Below threshold"]),
+                ("Experiments", edf)])
 
 
 def page_setup():
@@ -1236,7 +1679,7 @@ def page_setup():
                          hide_index=True)
             cmap = {c["id"]: f"{c['code']} · {c['title']}" for c in courses}
             cid = st.selectbox("Experiments for", list(cmap), format_func=cmap.get)
-            exps = q('SELECT number AS "No", title AS "Title" FROM experiments WHERE course_id=? '
+            exps = q('SELECT number AS "No", title AS "Title", co AS "CO" FROM experiments WHERE course_id=? '
                      "ORDER BY number, id", (cid,))
             if exps:
                 st.dataframe(pd.DataFrame(exps), hide_index=True)
@@ -1249,6 +1692,17 @@ def page_setup():
                     x("INSERT INTO experiments(course_id,number,title) VALUES(?,?,?)", (cid, num, ttl))
                     nxt = num + 1
                 st.rerun()
+            if exps:
+                elist = q("SELECT id, number, title, co FROM experiments WHERE course_id=? "
+                          "ORDER BY number, id", (cid,))
+                em = {e["id"]: f"{e['number'] or ''} {e['title']}".strip() for e in elist}
+                st.markdown("**Course outcome (CO) mapping**")
+                ce = st.selectbox("Experiment", list(em), format_func=em.get, key="co_exp")
+                cur = next(e["co"] for e in elist if e["id"] == ce) or ""
+                co_in = st.text_input("Course outcomes (e.g. CO1, CO3)", cur, key=f"co_in_{ce}")
+                if st.button("Save CO mapping"):
+                    x("UPDATE experiments SET co=? WHERE id=?", (co_in.strip(), ce))
+                    st.rerun()
     with t_batch:
         st.caption("Create batches and put students in them. Teachers are linked to batches in the Staff tab.")
         brows = {r["name"]: r for r in q("SELECT * FROM batches WHERE dept_id=?", (dept,))}
@@ -1367,6 +1821,11 @@ def page_admin():
     url = st.text_input("e.g. http://192.168.1.20:8501", get_setting("base_url", default_url()))
     if st.button("Save address"):
         set_setting("base_url", url.strip())
+        st.success("Saved.")
+    st.subheader("Institution name (printed on PDF and NAAC reports)")
+    cn = st.text_input("College name", get_setting("college_name", ""))
+    if st.button("Save college name"):
+        set_setting("college_name", cn.strip())
         st.success("Saved.")
     st.subheader("Storage & backups")
     st.write("Data tables: **Supabase PostgreSQL** ✅")
