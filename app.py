@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import time
 import zipfile
 from contextlib import contextmanager
@@ -22,10 +23,12 @@ import pandas as pd
 import psycopg2
 import qrcode
 import streamlit as st
+import streamlit.components.v1 as components
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 
-ROT_STEP, ROT_GRACE = 30, 2   # QR code changes every 30 s; accepted for about 60-90 s
+ROT_STEP, ROT_GRACE = 30, 1   # QR code changes every 30 s; accepted for 30-60 s
+SUBMIT_SEC = 120              # after a valid scan, time allowed to type roll number and PIN
 MAX_FAILS, LOCK_MIN, PIN_LEN = 5, 10, 4
 TIME_SLOTS = ["09:00 - 11:00", "11:00 - 13:00", "14:00 - 16:00", "16:00 - 18:00"]
 
@@ -98,6 +101,13 @@ ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS marks DOUBLE PRECISIO
 ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS grade TEXT DEFAULT '';
 ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS co TEXT DEFAULT '';
 ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS attempt_type TEXT DEFAULT 'Regular';
+ALTER TABLE experiment_completion ADD COLUMN IF NOT EXISTS verified_by INTEGER;
+UPDATE experiment_completion SET verified_by=teacher_id WHERE verified_by IS NULL;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS one_per_device INTEGER DEFAULT 1;
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS device_id TEXT DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS attendance_device_once ON attendance(session_id, device_id)
+  WHERE device_id <> '';
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS reason TEXT DEFAULT '';
 """
 
 
@@ -239,9 +249,9 @@ def set_setting(key, value):
       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
 
-def audit(user_id, action, detail=""):
-    x("INSERT INTO audit_log(ts,user_id,action,detail) VALUES(?,?,?,?)",
-      (iso(now()), user_id, action, detail))
+def audit(user_id, action, detail="", reason=""):
+    x("INSERT INTO audit_log(ts,user_id,action,detail,reason) VALUES(?,?,?,?,?)",
+      (iso(now()), user_id, action, detail, reason.strip()))
 
 
 @st.cache_resource
@@ -262,7 +272,7 @@ def init_db():
 # ------------------------------------------------- Backblaze B2 (records)
 TABLES = ["departments", "programmes", "semesters", "batches", "users", "students", "courses", "experiments", "sessions",
           "attendance", "experiment_completion", "teacher_batches", "audit_log", "settings"]
-NULL_COLS = {"dept_id", "experiment_id", "closed_ts", "archived_ts", "number", "user_id", "marks"}
+NULL_COLS = {"dept_id", "experiment_id", "closed_ts", "archived_ts", "number", "user_id", "marks", "verified_by"}
 
 
 @st.cache_resource
@@ -294,8 +304,8 @@ def session_record(sid):
                      "JOIN students st ON st.id=a.student_id WHERE a.session_id=? ORDER BY st.roll", (sid,))
     s["experiment_completed"] = q(
         "SELECT st.roll, st.name, ec.performed, ec.perf_date, ec.marks, ec.grade, ec.co, "
-        "ec.attempt_type, ec.completed_ts, ec.remarks FROM experiment_completion ec "
-        "JOIN students st ON st.id=ec.student_id WHERE ec.session_id=? ORDER BY st.roll", (sid,))
+        "ec.attempt_type, ec.completed_ts, ec.remarks, v.name AS verified_by FROM experiment_completion ec "
+        "JOIN students st ON st.id=ec.student_id LEFT JOIN users v ON v.id=ec.verified_by WHERE ec.session_id=? ORDER BY st.roll", (sid,))
     s["saved_at"] = iso(now())
     return s
 
@@ -506,7 +516,47 @@ def auto_close_expired():
             auto_close_session(r["id"], end)
 
 
-def student_mark(sess, roll, pin):
+DEVICE_HTML = """<!doctype html><html><body><script>
+function send(type, data) {
+  window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data), "*");
+}
+function newId() {
+  var a = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  return Array.from(a, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+}
+window.addEventListener("message", function (e) {
+  if (e.data.type !== "streamlit:render") return;
+  var id = "";
+  try {
+    id = localStorage.getItem("lab_device_id") || newId();
+    localStorage.setItem("lab_device_id", id);
+  } catch (err) { id = "blocked"; }
+  send("streamlit:setComponentValue", {value: id, dataType: "json"});
+});
+send("streamlit:componentReady", {apiVersion: 1});
+send("streamlit:setFrameHeight", {height: 0});
+</script></body></html>"""
+
+
+@st.cache_resource
+def _device_component():
+    path = tempfile.mkdtemp(prefix="lab_device_")
+    with open(os.path.join(path, "index.html"), "w", encoding="utf-8") as f:
+        f.write(DEVICE_HTML)
+    return components.declare_component("lab_device_id", path=path)
+
+
+def device_id():
+    """Random ID kept in this browser. None while loading, 'blocked' if storage is unavailable."""
+    return _device_component()(key="device", default=None)
+
+
+DEVICE_USED = ("This device has already been used to mark another student in this session. "
+               "Use your own phone or ask your teacher.")
+
+
+def student_mark(sess, roll, pin, device=""):
     bad = "Roll number or PIN is incorrect."
     rows = q("SELECT * FROM students WHERE dept_id=? AND UPPER(roll)=UPPER(?)",
              (sess["dept_id"], roll.strip()))
@@ -521,15 +571,24 @@ def student_mark(sess, roll, pin):
     clear_fails("student", s["id"])
     if sess["batch"] != "All" and s["batch"].lower() != sess["batch"].lower():
         return False, "This session is not for your batch."
+    mine = q("SELECT 1 FROM attendance WHERE session_id=? AND student_id=?", (sess["id"], s["id"]))
+    if mine:
+        return True, f"You are already marked present, {s['name']}."
+    if device and q("SELECT 1 FROM attendance WHERE session_id=? AND device_id=?", (sess["id"], device)):
+        audit(None, "device_blocked", f"session {sess['id']}; roll {s['roll']}")
+        return False, DEVICE_USED
     late_after = int(sess.get("late_after_min") or 0)
     mins_in = (now() - parse(sess["start_ts"])).total_seconds() / 60
     late = 1 if late_after and mins_in > late_after else 0
     with db() as c:
-        cur = c.execute("INSERT INTO attendance(session_id,student_id,ts,method,late) "
-                        "VALUES(?,?,?,'QR',?) ON CONFLICT DO NOTHING",
-                        (sess["id"], s["id"], iso(now()), late))
-        if cur.rowcount == 0:
+        cur = c.execute("INSERT INTO attendance(session_id,student_id,ts,method,late,device_id) "
+                        "VALUES(?,?,?,'QR',?,?) ON CONFLICT DO NOTHING",
+                        (sess["id"], s["id"], iso(now()), late, device))
+        inserted = cur.rowcount
+    if not inserted:   # a simultaneous submission got there first
+        if q("SELECT 1 FROM attendance WHERE session_id=? AND student_id=?", (sess["id"], s["id"])):
             return True, f"You are already marked present, {s['name']}."
+        return False, DEVICE_USED
     if late:
         return True, (f"Attendance marked for {s['name']}, but flagged as LATE "
                       f"({int(mins_in)} min after the session started). You may close this page.")
@@ -548,7 +607,11 @@ def student_page(sid, token):
     rows = q("""SELECT s.*, d.name AS dept, c.code, c.title AS ctitle
                 FROM sessions s JOIN departments d ON d.id=s.dept_id
                 JOIN courses c ON c.id=s.course_id WHERE s.id=?""", (sid,))
-    if not rows or not rot_valid(rows[0]["token"], token):
+    # The QR code is checked when the page opens; the student then has SUBMIT_SEC to submit.
+    key = f"scan_{sid}_{token}"
+    if rows and key not in st.session_state and rot_valid(rows[0]["token"], token):
+        st.session_state[key] = time.time()
+    if not rows or time.time() - st.session_state.get(key, 0) > SUBMIT_SEC:
         st.error("This QR code is invalid or has expired. Please scan the code that is "
                  "currently shown on your teacher's screen.")
         return
@@ -561,12 +624,22 @@ def student_page(sid, token):
     late_after = int(s.get("late_after_min") or 0)
     if late_after:
         st.caption(f"Entries made more than {late_after} minutes after the session started are flagged as late.")
+    enforce = bool(s.get("one_per_device"))
+    device = device_id() if enforce else ""
+    if enforce and device == "blocked":
+        st.error("Your browser is blocking storage. Allow it (or leave private mode) and scan again, "
+                 "or ask your teacher to mark you manually.")
+        return
+    st.caption(f"Submit within {SUBMIT_SEC // 60} minutes of scanning.")
     with st.form("mark"):
         roll = st.text_input("Roll number")
         pin = st.text_input("Your PIN", type="password")
         go = st.form_submit_button("Mark me present", type="primary")
     if go:
-        ok, msg = student_mark(s, roll, pin)
+        if enforce and not device:
+            st.warning("The page is still loading. Press the button again.")
+            return
+        ok, msg = student_mark(s, roll, pin, device)
         (st.success if ok else st.error)(msg)
 
 
@@ -683,6 +756,8 @@ def page_new_session():
     window = st.slider("Students can scan for (minutes)", 5, 60, 15)
     late_after = st.number_input("Flag entries as late after (minutes from start)", 1, window,
                                  min(5, window))
+    one_dev = st.checkbox("Allow only one submission per device", value=True,
+                          help="Stops one phone from marking several students.")
     st.caption("The session closes automatically when the scan window ends. You can also close it earlier.")
     if st.button("Start session & show QR", type="primary"):
         if not topic.strip():
@@ -695,10 +770,10 @@ def page_new_session():
             st.error("This batch is not assigned to you.")
             return
         sid = x("INSERT INTO sessions(dept_id,course_id,experiment_id,topic,batch,teacher_id,"
-                "start_ts,window_min,token,slot_date,slot,late_after_min) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "start_ts,window_min,token,slot_date,slot,late_after_min,one_per_device) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (dept, course_id, exp_id, topic.strip(), batch, u["id"], iso(now()), window,
-                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after)))
+                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after), int(one_dev)))
         audit(u["id"], "session_start", f"session {sid}; {sdate} {slot}")
         st.session_state.open_session = sid
         st.session_state.goto = "Session"
@@ -794,25 +869,39 @@ def experiment_panel(s, u):
                 "Type": st.column_config.SelectboxColumn("Regular / Repeat / Makeup",
                                                          options=ATTEMPT_TYPES, required=True),
                 "Remarks": st.column_config.TextColumn("Remarks")})
+        why = st.text_input("Reason (required when changing a saved record)", key=f"ec_why_{sid}")
         if st.button("Save experiment records", key=f"ec_save_{sid}"):
+            same = lambda a, b: _txt(None if pd.isna(a) else a) == _txt(None if pd.isna(b) else b)
+            changed = [i for i in edited.index
+                       if i not in recs or any(not same(df.at[i, k], edited.at[i, k]) for k in df.columns)]
+            amended = [i for i in changed if i in recs]
+            if amended and not why.strip():
+                st.error("Enter a reason for changing saved records.")
+                return
+            if not changed:
+                st.info("Nothing has changed.")
+                return
             with db() as c:
-                for i, r in edited.iterrows():
+                for i, r in edited.loc[changed].iterrows():
                     d = r["Date"]
                     marks = None if pd.isna(r["Marks"]) else float(r["Marks"])
                     c.execute(
                         "INSERT INTO experiment_completion(dept_id,session_id,experiment_id,course_id,"
                         "student_id,teacher_id,completed_ts,remarks,performed,perf_date,marks,grade,co,"
-                        "attempt_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        "attempt_type,verified_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(session_id,student_id) DO UPDATE SET teacher_id=excluded.teacher_id, "
                         "completed_ts=excluded.completed_ts, remarks=excluded.remarks, "
                         "performed=excluded.performed, perf_date=excluded.perf_date, marks=excluded.marks, "
-                        "grade=excluded.grade, co=excluded.co, attempt_type=excluded.attempt_type",
+                        "grade=excluded.grade, co=excluded.co, attempt_type=excluded.attempt_type, "
+                        "verified_by=excluded.verified_by",
                         (s["dept_id"], sid, s["experiment_id"], s["course_id"], int(i), u["id"],
                          iso(now()), _txt(r["Remarks"]), 1 if r["Performed"] else 0,
                          "" if d is None or pd.isna(d) else str(d)[:10], marks, _txt(r["Grade"]),
-                         _txt(r["CO"]), r["Type"] if r["Type"] in ATTEMPT_TYPES else "Regular"))
+                         _txt(r["CO"]), r["Type"] if r["Type"] in ATTEMPT_TYPES else "Regular", u["id"]))
             n_perf = int(edited["Performed"].sum())
-            audit(u["id"], "experiment_completion", f"session {sid}; {n_perf} of {len(edited)} performed")
+            audit(u["id"], "experiment_completion",
+                  f"session {sid}; saved rolls: {', '.join(edited.loc[changed, 'Roll'])}; "
+                  f"{n_perf} of {len(edited)} performed", why)
             if s["status"] == "closed":
                 archive_session(sid)   # keep the Backblaze record in step
             st.session_state.flash = ("success", f"Experiment records saved: {n_perf} of {len(edited)} "
@@ -865,6 +954,7 @@ def page_session():
             c1, c2 = st.columns(2)
             if c1.button("Extend 10 minutes"):
                 x("UPDATE sessions SET window_min=window_min+10 WHERE id=?", (sid,))
+                audit(u["id"], "session_extend", f"session {sid}; +10 min")
                 st.rerun()
             if c2.button("Close & submit attendance", type="primary"):
                 x("UPDATE sessions SET status='closed', closed_ts=? WHERE id=?", (iso(now()), sid))
@@ -879,11 +969,15 @@ def page_session():
         if s.get("auto_closed"):
             st.info(f"Closed automatically at {s['closed_ts']} when the scan window ended. "
                     "Changes now need a reason and are logged.")
+            why = st.text_input("Reason for reopening", key=f"reopen_why_{sid}")
             if st.button("Reopen for 10 more minutes"):
+                if not why.strip():
+                    st.error("A reason is required to reopen a session.")
+                    st.stop()
                 used = int((now() - parse(s["start_ts"])).total_seconds() // 60) + 1
                 x("UPDATE sessions SET status='open', closed_ts=NULL, archived_ts=NULL, auto_closed=0, "
                   "window_min=? WHERE id=?", (used + 10, sid))
-                audit(u["id"], "session_reopen", f"session {sid}")
+                audit(u["id"], "session_reopen", f"session {sid}", why)
                 st.rerun()
         else:
             st.info(f"Closed at {s['closed_ts']}. Changes now need a reason and are logged.")
@@ -918,15 +1012,17 @@ def page_session():
                         c.execute("DELETE FROM attendance WHERE session_id=? AND student_id=?", (sid, i))
                         c.execute("DELETE FROM experiment_completion WHERE session_id=? AND student_id=?",
                                   (sid, i))
-                audit(u["id"], "manual_edit", f"session {sid}; +{len(add)} -{len(rem)} late-cleared {len(clr)}; "
-                                           f"{reason.strip()}")
+                rolls = {r["id"]: r["roll"] for r in sts}
+                names = lambda ids: ", ".join(rolls[i] for i in ids) or "none"
+                audit(u["id"], "manual_edit", f"session {sid}; added: {names(add)}; removed: {names(rem)}; "
+                                              f"late cleared: {names(clr)}", reason)
                 if s["status"] == "closed":
                     archive_session(sid)   # keep the Backblaze record in step
                 st.rerun()
 
     with st.expander("Edit history (who changed what, and why)"):
         hist = q('SELECT a.ts AS "Time", COALESCE(u.name, \'System\') AS "By", a.action AS "Action", '
-                 'a.detail AS "Detail" FROM audit_log a LEFT JOIN users u ON u.id=a.user_id '
+                 'a.detail AS "Detail", a.reason AS "Reason" FROM audit_log a LEFT JOIN users u ON u.id=a.user_id '
                  "WHERE a.detail=? OR a.detail LIKE ? ORDER BY a.id", (f"session {sid}", f"session {sid};%"))
         if hist:
             st.dataframe(pd.DataFrame(hist), hide_index=True)
@@ -1376,9 +1472,11 @@ def semester_report(dept):
         f'SELECT st.roll AS "Roll", st.name AS "Name", c.code AS "Course", s.topic AS "Experiment", '
         "CASE WHEN ec.performed=1 THEN 'Yes' ELSE 'No' END AS \"Performed\", "
         'COALESCE(NULLIF(ec.perf_date,\'\'), LEFT(ec.completed_ts,10)) AS "Date", ec.marks AS "Marks", '
-        'ec.grade AS "Grade", ec.co AS "CO", ec.attempt_type AS "Type", ec.remarks AS "Remarks" '
+        'ec.grade AS "Grade", ec.co AS "CO", ec.attempt_type AS "Type", ec.remarks AS "Remarks", '
+        'v.name AS "Verified by" '
         "FROM experiment_completion ec JOIN students st ON st.id=ec.student_id "
         "JOIN sessions s ON s.id=ec.session_id JOIN courses c ON c.id=ec.course_id "
+        "LEFT JOIN users v ON v.id=ec.verified_by "
         f"WHERE ec.course_id IN ({ph}) AND COALESCE(NULLIF(ec.perf_date,''), LEFT(ec.completed_ts,10)) "
         "BETWEEN ? AND ? ORDER BY st.roll, c.code, s.start_ts", cids + [str(d_from), str(d_to)]))
     if len(recs) and batch != "All":
@@ -1486,12 +1584,15 @@ def experiment_report(dept):
         'SELECT ec.student_id AS sid, st.roll AS "Roll", st.name AS "Name", st.batch AS "Batch", '
         's.topic AS "Experiment", CASE WHEN ec.performed=1 THEN \'Yes\' ELSE \'No\' END AS "Performed", '
         'COALESCE(NULLIF(ec.perf_date,\'\'), LEFT(ec.completed_ts,10)) AS "Date", ec.marks AS "Marks", '
-        'ec.grade AS "Grade", ec.co AS "CO", ec.attempt_type AS "Type", ec.remarks AS "Remarks" '
+        'ec.grade AS "Grade", ec.co AS "CO", ec.attempt_type AS "Type", ec.remarks AS "Remarks", '
+        'v.name AS "Verified by" '
         "FROM experiment_completion ec JOIN students st ON st.id=ec.student_id "
+        "LEFT JOIN users v ON v.id=ec.verified_by "
         "JOIN sessions s ON s.id=ec.session_id WHERE ec.course_id=? ORDER BY st.roll, s.start_ts",
         (course_id,)) if r["sid"] in stu_ids]
     recs = pd.DataFrame(rec_rows, columns=["sid", "Roll", "Name", "Batch", "Experiment", "Performed", "Date",
-                                           "Marks", "Grade", "CO", "Type", "Remarks"]).drop(columns="sid")
+                                           "Marks", "Grade", "CO", "Type", "Remarks",
+                                           "Verified by"]).drop(columns="sid")
     st.subheader("Detailed records (date, marks/grade, CO, repeat/makeup, remarks)")
     st.dataframe(recs, hide_index=True)
     about = pd.DataFrame({"Item": ["Report", "Department", "Course", "Batch", "Generated"],
@@ -1801,6 +1902,30 @@ def page_setup():
                     st.success("Password reset. The teacher must change it at next login.")
 
 
+def page_audit():
+    """Who changed what, when and why. Coordinators see their own department."""
+    u = st.session_state.user
+    st.header("Audit log")
+    c1, c2 = st.columns(2)
+    d_from = c1.date_input("From", date.today() - timedelta(days=30), key="al_from")
+    d_to = c2.date_input("To", date.today(), key="al_to")
+    sql = ('SELECT a.ts AS "When", COALESCE(u.name, \'System\') AS "Who", a.action AS "What", '
+           'a.detail AS "Detail", a.reason AS "Why" FROM audit_log a LEFT JOIN users u ON u.id=a.user_id '
+           "WHERE LEFT(a.ts,10) BETWEEN ? AND ?")
+    args = [str(d_from), str(d_to)]
+    if u["role"] != "admin":
+        sql += (" AND (u.dept_id=? OR (a.detail LIKE ? AND split_part(split_part(a.detail, ';', 1), ' ', 2) "
+                "IN (SELECT CAST(id AS TEXT) FROM sessions WHERE dept_id=?)))")
+        args += [u["dept_id"], "session %", u["dept_id"]]
+    rows = q(sql + " ORDER BY a.id DESC LIMIT 1000", args)
+    if not rows:
+        st.info("No entries in this period.")
+        return
+    df = pd.DataFrame(rows)
+    st.dataframe(df, hide_index=True)
+    st.download_button("Download CSV", df.to_csv(index=False).encode(), f"audit_{d_from}_{d_to}.csv", "text/csv")
+
+
 def page_admin():
     st.header("Administration")
     st.subheader("Departments")
@@ -1892,6 +2017,7 @@ def main():
              "Students": page_students, "Reports": page_reports}
     if u["role"] in ("admin", "coordinator"):
         pages["Setup"] = page_setup
+        pages["Audit log"] = page_audit
     if u["role"] == "admin":
         pages["College report"] = page_college
         pages["Administration"] = page_admin
