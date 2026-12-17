@@ -1,0 +1,7 @@
+streamlit>=1.37
+bcrypt
+pandas
+openpyxl
+qrcode[pil]
+psycopg2-binary
+boto3
