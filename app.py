@@ -218,7 +218,8 @@ def audit(user_id, action, detail=""):
 
 
 @st.cache_resource
-def _ensure_schema(url):
+def _ensure_schema(url, schema_sig):
+    """schema_sig changes whenever SCHEMA changes, so new tables are created on redeploy."""
     with db() as c:
         c.execute(SCHEMA)
         if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
@@ -228,7 +229,7 @@ def _ensure_schema(url):
 
 
 def init_db():
-    _ensure_schema(_db_url())
+    _ensure_schema(_db_url(), hashlib.md5(SCHEMA.encode()).hexdigest())
 
 
 # ------------------------------------------------- Backblaze B2 (records)
