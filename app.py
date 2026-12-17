@@ -81,7 +81,14 @@ def _db_url():
     if url:
         return url
     cfg = secret("database")
-    return cfg["url"] if cfg else None
+    if not cfg:
+        return None
+    if "host" in cfg:   # separate fields: the password may contain any characters
+        from psycopg2.extensions import make_dsn
+        return make_dsn(host=cfg["host"], port=str(cfg.get("port", 5432)),
+                        dbname=cfg.get("dbname", "postgres"), user=cfg["user"],
+                        password=str(cfg["password"]), sslmode=cfg.get("sslmode", "require"))
+    return cfg["url"]
 
 
 @st.cache_resource
